@@ -6,6 +6,9 @@ on the configured lifecycle provider.
 
 - A local provider may attach to a local container/process.
 - A control-plane provider may proxy a provider-specific remote console.
+- A managed tenant whose server has no Docker client refuses the terminal. The
+  workspace runs in its own container, so a shell on the server is not the
+  workspace's shell.
 - An external workspace may not expose a managed terminal at all.
 
 Core must not describe the control-plane terminal as universally using SSH,

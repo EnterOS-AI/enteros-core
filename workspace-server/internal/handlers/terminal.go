@@ -130,14 +130,16 @@ func (h *TerminalHandler) HandleConnect(c *gin.Context) {
 }
 
 // handleLocalConnect attaches to a Docker container running on this
-// tenant's Docker daemon. When no Docker client is available it means this
-// process runs INSIDE the workspace container on a molecules-server
-// (local-docker) tenant — by security design the tenant never gets a docker
-// socket into the host daemon (that is the container-escape surface). In that
-// mode "the container" IS this process's own container, so we hand out a shell
-// on THIS filesystem via a local PTY instead of docker-exec.
+// tenant's Docker daemon. Without a Docker client there is no container to
+// attach to. On a managed tenant (MOLECULE_ORG_ID set) the workspace runs in
+// its own container elsewhere, so the terminal is refused: a local shell would
+// be a shell on this server. A self-hosted server hands out that local shell.
 func (h *TerminalHandler) handleLocalConnect(c *gin.Context, workspaceID string) {
 	if h.docker == nil {
+		if strings.TrimSpace(os.Getenv("MOLECULE_ORG_ID")) != "" {
+			refuseTerminal(c, workspaceID)
+			return
+		}
 		h.handleLocalShellConnect(c, workspaceID)
 		return
 	}
@@ -268,9 +270,27 @@ func (h *TerminalHandler) handleLocalConnect(c *gin.Context, workspaceID string)
 	<-done
 }
 
+// terminalRefusal is what the canvas terminal shows on a refusal. The canvas
+// prints "Connected to workspace shell" as soon as the socket opens; the leading
+// escape sequence clears the screen, so only the refusal is left to read.
+const terminalRefusal = "\x1b[2J\x1b[HThe terminal is not available on this platform.\r\n"
+
+// refuseTerminal says no on an open socket. A browser hides the status and the
+// body of a failed WebSocket handshake, so the canvas could not show the reason.
+func refuseTerminal(c *gin.Context, workspaceID string) {
+	conn, err := termUpgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		log.Printf("Terminal WebSocket upgrade error (refusal) for ws=%s: %v", workspaceID, err)
+		return
+	}
+	defer conn.Close()
+	_ = conn.WriteMessage(websocket.TextMessage, []byte(terminalRefusal))
+	_ = conn.WriteMessage(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+}
+
 // localShellCommand builds the argv for the local login shell handed to the
-// canvas terminal when this process runs inside the workspace container with
-// no docker socket (molecules-server / local-docker tenant). Bash first for
+// canvas terminal on a self-hosted server with no docker socket. Bash first for
 // tab-completion + history, /bin/sh as the POSIX fallback — mirroring the
 // shell-fallback the docker-exec path (handleLocalConnect) uses. Exposed as a
 // var so tests can assert the fallback ordering without spawning a real PTY.
@@ -284,12 +304,8 @@ var localShellCommand = func() ([]string, error) {
 }
 
 // handleLocalShellConnect gives the canvas terminal a shell on THIS process's
-// own container filesystem. Used on molecules-server (local-docker) tenants
-// where the workspace-server runs inside the workspace container and — by
-// security design — has no docker client to exec into a sibling container.
-// The container the caller wants to reach IS the one this process lives in,
-// so a local PTY running the login shell is the faithful equivalent of the
-// docker-exec `/bin/bash`→`/bin/sh` session the Docker path opens.
+// own machine: a local PTY running the login shell. Only for a self-hosted
+// server without a docker client, never for a managed tenant (handleLocalConnect).
 //
 // All HandleConnect auth (KI-005 canCommunicateCheck + token binding) has
 // already run before dispatch, so this path is reached only for an authorized
