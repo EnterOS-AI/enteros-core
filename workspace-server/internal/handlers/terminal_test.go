@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -742,6 +743,66 @@ func TestHandleLocalConnect_NilDocker_DoesNotServiceUnavailable(t *testing.T) {
 	if w.Code == http.StatusServiceUnavailable &&
 		strings.Contains(w.Body.String(), "Docker not available") {
 		t.Errorf("nil-docker local terminal still 503s 'Docker not available' — FIX #1 regressed: %s", w.Body.String())
+	}
+}
+
+// TestHandleConnect_ManagedTenantNilDocker_OpensNoShell: on a managed tenant
+// every workspace runs in its own container. Without a docker client a local
+// shell would be a shell on the workspace-server itself, so none may start. The
+// socket still opens, because a browser hides the reason of a failed handshake
+// and the canvas prints each frame it receives.
+func TestHandleConnect_ManagedTenantNilDocker_OpensNoShell(t *testing.T) {
+	t.Setenv("MOLECULE_ORG_ID", "org-managed")
+	mock := setupTestDB(t)
+	mock.ExpectQuery("SELECT COALESCE").
+		WithArgs("ws-managed").
+		WillReturnRows(sqlmock.NewRows([]string{"instance_id"}).AddRow("enteros-ws-0123456789ab"))
+
+	var shellStarted atomic.Bool
+	prev := localShellCommand
+	localShellCommand = func() ([]string, error) {
+		shellStarted.Store(true)
+		return []string{"/bin/sh", "-c", "exit 0"}, nil
+	}
+	t.Cleanup(func() { localShellCommand = prev })
+
+	h := NewTerminalHandler(nil)
+	handlerDone := make(chan struct{})
+	r := gin.New()
+	r.GET("/workspaces/:id/terminal", func(c *gin.Context) {
+		defer close(handlerDone)
+		h.HandleConnect(c)
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/workspaces/ws-managed/terminal"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var got strings.Builder
+	var readErr error
+	for readErr == nil {
+		var data []byte
+		_, data, readErr = conn.ReadMessage()
+		got.Write(data)
+	}
+	_ = conn.Close()
+	<-handlerDone
+
+	if shellStarted.Load() {
+		t.Error("a shell was started on the workspace-server")
+	}
+	if want := "The terminal is not available on this platform."; !strings.Contains(got.String(), want) {
+		t.Errorf("the canvas received %q, want it to contain %q", got.String(), want)
+	}
+	if !websocket.IsCloseError(readErr, websocket.CloseNormalClosure) {
+		t.Errorf("socket ended with %v, want a normal close", readErr)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet sqlmock expectations: %v", err)
 	}
 }
 
